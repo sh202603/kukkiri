@@ -398,6 +398,11 @@ class LtxRestorer:
         finally:
             limits.end(token)
 
+    def _drain(self) -> None:
+        # empty_cache() and .cpu() wait for this thread's queued GPU work in calls that hold up the GPU work of every
+        # other thread (allocations, kernels, copies) meanwhile; waiting for it here first does not
+        torch.cuda.current_stream(self.device).synchronize()
+
     def _restore_canvas(self, crops, lead=None) -> np.ndarray:
         from ltx_core.components.diffusion_steps import EulerDiffusionStep
         from ltx_core.components.noisers import GaussianNoiser
@@ -432,6 +437,7 @@ class LtxRestorer:
             conds.insert(0, VideoConditionByLatentIndex(self.encoder(y).to(self.dtype), LEAD_STRENGTH, 0))
         if self.resident_blocks is not None:
             del video, x
+            self._drain()
             torch.cuda.empty_cache()
         sf = SpatioTemporalScaleFactors.default()
         latent = create_initial_video_latent(
@@ -455,9 +461,12 @@ class LtxRestorer:
         out = tools.unpatchify(tools.clear_conditioning(state)).latent
         if self.resident_blocks is not None:
             del state, res, spec
+            self._drain()
             torch.cuda.empty_cache()
         frames = torch.cat(list(self.decoder.decode_video(out.to(self.vae_dtype), None, g)))
-        out = (frames[:n].float().clamp(0, 1) * 255 + 0.5).to(torch.uint8).flip(-1).cpu().numpy()
+        out = (frames[:n].float().clamp(0, 1) * 255 + 0.5).to(torch.uint8).flip(-1)
+        self._drain()
+        out = out.cpu().numpy()
         if self.resident_blocks is not None:
             del frames
             torch.cuda.empty_cache()
