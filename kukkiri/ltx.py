@@ -140,13 +140,92 @@ def _read_to_device(path: Path, device: torch.device, on_host=lambda name: False
     return out
 
 
+class _Prefetch:
+    """Copies each streamed block to the GPU one block ahead, on a stream of its own, so the copy runs during the
+    block before it instead of in front of its own.
+
+    The blocks share two slots of GPU tensors (block i uses slot i % 2), allocated at the first block of a forward
+    and freed after the last. Events keep the order: a copy into a slot waits for the block that last ran from it,
+    and a block waits for its own copy."""
+
+    SLOTS = 2
+
+    def __init__(self, parked: list, device: torch.device) -> None:
+        self.parked, self.device = parked, device
+        self.stream = torch.cuda.Stream(device)
+        self.slots = None
+        self.copied: list = [None] * self.SLOTS
+        self.used: list = [None] * self.SLOTS
+        self.staged: dict[int, int] = {}
+
+    @staticmethod
+    def fits(parked: list) -> bool:
+        layout = [(cpu.shape, cpu.dtype) for _, cpu in parked[0]]
+        return all([(cpu.shape, cpu.dtype) for _, cpu in p] == layout for p in parked)
+
+    def _fetch(self, i: int) -> None:
+        s = i % self.SLOTS
+        if self.used[s] is not None:
+            self.stream.wait_event(self.used[s])
+        with torch.cuda.stream(self.stream):
+            for gpu, (_, cpu) in zip(self.slots[s], self.parked[i]):
+                gpu.copy_(cpu, non_blocking=True)
+        self.copied[s] = torch.cuda.Event()
+        self.copied[s].record(self.stream)
+        self.staged[i] = s
+
+    def load(self, i: int) -> None:
+        if i == 0 or self.slots is None:
+            self.staged.clear()
+            if self.slots is None:
+                self.slots = [[torch.empty(cpu.shape, dtype=cpu.dtype, device=self.device) for _, cpu in self.parked[0]]
+                              for _ in range(self.SLOTS)]
+            # the first copies wait for everything queued on the computing stream so far: a new slot can reuse the
+            # memory of a freed temporary whose writing kernel is still queued there, and a copy on the other stream
+            # that ran before that kernel would be overwritten by it
+            start = torch.cuda.Event()
+            start.record(torch.cuda.current_stream(self.device))
+            self.used = [start] * self.SLOTS
+        if i not in self.staged:
+            self._fetch(i)
+        s = self.staged.pop(i)
+        torch.cuda.current_stream(self.device).wait_event(self.copied[s])
+        for (t, _), gpu in zip(self.parked[i], self.slots[s]):
+            t.data = gpu
+        if i + 1 < len(self.parked):
+            self._fetch(i + 1)
+
+    def unload(self, i: int) -> None:
+        s = i % self.SLOTS
+        self.used[s] = torch.cuda.Event()
+        self.used[s].record(torch.cuda.current_stream(self.device))
+        for t, cpu in self.parked[i]:
+            t.data = cpu
+        if i + 1 == len(self.parked):
+            self.slots = None
+            self.staged.clear()
+
+
 def _stream_blocks(blocks: torch.nn.ModuleList, keep: int, device: torch.device) -> None:
     park = _HostPark()
+    streamed = []
     for block in list(blocks)[keep:]:
         tensors = list(block.parameters()) + list(block.buffers())
         parked = [(t, t.data if t.device.type == "cpu" else park(t.data.to("cpu"))) for t in tensors]
         for t, cpu in parked:
             t.data = cpu
+        streamed.append((block, parked))
+    ahead = None
+    if os.environ.get("KUKKIRI_LTX_PREFETCH", "1") != "0" and device.type == "cuda" and streamed:
+        if _Prefetch.fits([p for _, p in streamed]):
+            ahead = _Prefetch([p for _, p in streamed], device)
+        else:
+            logger.warning("kiyo-ltx: the streamed blocks differ in layout, copying them without prefetch")
+    for i, (block, parked) in enumerate(streamed):
+        if ahead is not None:
+            block.register_forward_pre_hook(lambda _mod, _args, i=i: ahead.load(i))
+            block.register_forward_hook(lambda _mod, _args, _out, i=i: ahead.unload(i))
+            continue
 
         def load(_mod, _args, parked=parked):
             for t, cpu in parked:
