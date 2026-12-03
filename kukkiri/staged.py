@@ -39,6 +39,9 @@ def plan(produce, frames, n_frames: int, progress=None) -> list:
 
 
 CLIP_BYTES = 15 << 20
+# threads that compress the restored clips, and how many clips may wait for one: compressing a clip takes about
+# twice as long as restoring it, so with two the LTX pass waits for them
+SAVERS = 4
 
 
 def _save_clip(path: Path, frames: np.ndarray) -> int:
@@ -84,7 +87,7 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
     clip_frames, done_frames = sum(len(j[3]) for j in jobs), [0]
     work.mkdir(parents=True, exist_ok=True)
     check_disk(work, len(jobs))
-    pool, saving, sizes = ThreadPoolExecutor(2), [], []
+    pool, saving, sizes = ThreadPoolExecutor(SAVERS), [], []
 
     def saved(future) -> None:
         sizes.append(future.result())
@@ -103,7 +106,7 @@ def ltx_pass(events: list, frames, ltx, min_size: float, work: Path, progress=No
             if not fish and (tr.track_id, sp[-1] - SEAM + 1) in starts:
                 leads[(tr.track_id, sp[-1] - SEAM + 1)] = keep_lead(cc, restored)
             saving.append(pool.submit(_save_clip, p, restored))
-            while len(saving) > 2:
+            while len(saving) > SAVERS:
                 saved(saving.pop(0))
             out[(tr.track_id, sp[0])] = p
             k += 1
