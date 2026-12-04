@@ -330,6 +330,25 @@ def _fp16_attention(module: torch.nn.Module) -> None:
                 setattr(m, name, half(getattr(m, name)))
 
 
+def _kitchen_attention(module: torch.nn.Module) -> bool:
+    try:
+        import comfy_kitchen
+    except ImportError:
+        return False
+    if not comfy_kitchen.int8_attention_is_available():
+        return False
+
+    def call(q, k, v, heads):
+        b, _, d = q.shape
+        q, k, v = (t.view(b, -1, heads, d // heads).transpose(1, 2) for t in (q, k, v))
+        return comfy_kitchen.int8_attention(q, k, v).transpose(1, 2).reshape(b, -1, d)
+
+    for name, m in module.named_modules():
+        if name.endswith(".attn1") and callable(getattr(m, "attention_function", None)):
+            m.attention_function = call
+    return True
+
+
 def pad_len(n: int) -> int:
     return 8 * -(-(n - 1) // 8) + 1
 
@@ -373,6 +392,8 @@ class LtxRestorer:
         if older:
             _fp16_attention(self.model)
             _fp16_vae(self.encoder, self.decoder)
+        if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_attention(self.model):
+            logger.info("kiyo-ltx: self-attention on comfy-kitchen's int8 kernel")
         if compile:
             from ltx_core.model.transformer.compiling import CompilationConfig, compile_transformer
 
