@@ -365,6 +365,11 @@ class LtxRestorer:
             device=self.device, dtype=self.vae_dtype
         )
         self.decoder = disable_memory_efficient_decode(dec.eval())
+        if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0":
+            from kukkiri import vae_conv
+
+            if vae_conv.replace(self.encoder, self.decoder):
+                logger.info("kiyo-ltx: the VAE's 3x3x3 convolutions on comfy-kitchen's fp16 kernel")
         if older:
             _fp16_attention(self.model)
             _fp16_vae(self.encoder, self.decoder)
