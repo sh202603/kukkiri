@@ -20,6 +20,7 @@ SIGMAS = (1.0, 0.725, 0.0)
 FPS = 30.0
 SEED = 42
 LEAD_STRENGTH = 0.85
+NVFP4_MAX = 448.0 * 6.0
 
 
 class Int8Linear(torch.nn.Module):
@@ -47,6 +48,34 @@ class Int8Linear(torch.nn.Module):
         y = y.to(x.dtype)
         if self.bias is not None:
             y = y + self.bias
+        return y.reshape(*x.shape[:-1], self.out_features)
+
+
+class Nvfp4Linear(torch.nn.Module):
+
+    def __init__(self, in_features: int, out_features: int, bias: bool) -> None:
+        super().__init__()
+        import comfy_kitchen
+
+        self.kitchen = comfy_kitchen
+        self.in_features, self.out_features = in_features, out_features
+        self.register_buffer("weight", torch.empty(out_features, in_features // 2, dtype=torch.uint8))
+        self.register_buffer("weight_scale", torch.empty(-(-out_features // 128) * 128, -(-in_features // 64) * 4, dtype=torch.uint8))
+        self.register_buffer("weight_scale_2", torch.empty(1, dtype=torch.float32))
+        self.bias = torch.nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), False) if bias else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ck = self.kitchen
+        rows = x.reshape(-1, x.shape[-1])
+        blocks = self.weight_scale.view(torch.float8_e4m3fn)
+        if rows.shape[0] % 16:
+            y = (rows.float() @ ck.dequantize_nvfp4(self.weight, self.weight_scale_2, blocks, torch.float32).t()).to(x.dtype)
+            if self.bias is not None:
+                y = y + self.bias
+        else:
+            s = (rows.abs().amax().float().clamp_min(1e-8) / NVFP4_MAX).reshape(1)
+            q, q_blocks = ck.quantize_nvfp4(rows.contiguous(), s)
+            y = ck.scaled_mm_nvfp4(q, self.weight, s, self.weight_scale_2, q_blocks, blocks, bias=self.bias, out_dtype=x.dtype)
         return y.reshape(*x.shape[:-1], self.out_features)
 
 
@@ -397,11 +426,14 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
     unmerged: dict = {}
     if adapter is not None:
         _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped else None)
+    if any(k.endswith(".weight_scale_2") for k in state):
+        import comfy_kitchen  # noqa: F401  before the meta device below, or its lookup tables end up there
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
             with torch.device("meta"):
-                q = Int8Linear(mod.in_features, mod.out_features, mod.bias is not None)
+                kind = Nvfp4Linear if f"{name}.weight_scale_2" in state else Int8Linear
+                q = kind(mod.in_features, mod.out_features, mod.bias is not None)
             setattr(model.get_submodule(parent), child, q)
     model.load_state_dict(state, strict=True, assign=True)
     for name, (a, b) in unmerged.items():
@@ -528,6 +560,15 @@ class LtxRestorer:
 
         tr, vae, prompt = ltx_paths(Path(weights_dir), version)
         extra = adapter_extra(version, strength)
+        own = os.environ.get("KUKKIRI_LTX_TRANSFORMER")
+        if own:
+            tr = Path(own)
+            with open(tr, "rb") as f:
+                made_for = _header(f)[1].get("kukkiri_version")
+            if made_for != version or strength != 1.0:
+                raise RuntimeError(f"{tr.name} was made for {made_for} at strength 1.0, not for {version} at {strength}")
+            extra = 0.0
+            logger.warning(f"kiyo-ltx: transformer from {tr}")
         from kukkiri import health
 
         health.pinned.update(bytes=0, refused="")
