@@ -13,8 +13,8 @@
 >   (8.4 GB) next to the int8 weights, and kiyo-ltx uses it when it is there: faster, with less RAM. It needs an RTX 50
 >   series GPU and `pip install comfy-kitchen==0.2.42`. `KUKKIRI_LTX_NVFP4=0` goes back to int8.
 >
-> Measured on Linux only so far. The output differs a little from int8 (38 to 46 dB, Y PSNR), and the visual checks are
-> not finished.
+> Both were measured on Linux (RTX 5080) and Windows (RTX 5060 Ti 16 GB). The NVFP4 output differs a little from int8
+> (37 to 47 dB, Y PSNR); side by side on a few clips, the difference was acceptable.
 
 Restore mosaic-censored video. kukkiri finds the pixelated areas in every frame, follows them through the scene and
 rebuilds what is under them, then writes the result back into the original video with its sound. It streams the
