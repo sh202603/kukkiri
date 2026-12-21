@@ -5,21 +5,30 @@ from kukkiri.geometry import CLIP, LEAD, SEAM, seam_weights
 SIDE = 32
 
 
+def _pad(x):
+    import torch
+
+    h, w = x.shape[1:3]
+    if not (-h % SIDE or -w % SIDE):
+        return x
+    ys = torch.arange(h + -h % SIDE, device=x.device).clamp_(max=h - 1)
+    xs = torch.arange(w + -w % SIDE, device=x.device).clamp_(max=w - 1)
+    return x[:, ys[:, None], xs]
+
+
 def _restore_clip(ltx, clip, lead=None):
     import torch
-    import torch.nn.functional as F
 
-    h, w = clip.shape[1:3]
-    x = F.pad(clip.permute(0, 3, 1, 2).float(), (0, -w % SIDE, 0, -h % SIDE), mode="replicate")
+    h, w = clip[0].shape[:2]
+    device = clip[0].device
+    x = _pad(torch.stack(clip))
     try:
-        if lead is not None:
-            lead = F.pad(lead.permute(0, 3, 1, 2).float(), (0, -w % SIDE, 0, -h % SIDE), mode="replicate")
-            lead = lead.permute(0, 2, 3, 1).to(torch.uint8)
-        out = ltx.restore_canvas(x.permute(0, 2, 3, 1).to(torch.uint8), lead)
+        out = ltx.restore_canvas(x, None if lead is None else _pad(lead))
     except torch.OutOfMemoryError as e:
         raise MemoryError(f"not enough GPU memory to restore the full frame at {w}x{h}: use a smaller video (or "
                           "--max-1080p above 1080p), or restore without --full-frame") from e
-    return torch.from_numpy(out[:, :h, :w]).to(clip.device).float()
+    del x
+    return torch.from_numpy(out[:, :h, :w]).to(device).float()
 
 
 def restore(frames, ltx, sink) -> int:
@@ -32,7 +41,7 @@ def restore(frames, ltx, sink) -> int:
         nonlocal tail, lead, start
         sp = list(range(len(clip)))
         w = seam_weights(sp, tail is not None, not last)
-        y = _restore_clip(ltx, torch.stack(clip), lead)
+        y = _restore_clip(ltx, clip, lead)
         n = len(clip) if last else len(clip) - SEAM
         lead = None if last else (y[n:n + LEAD] + 0.5).clamp(0, 255).to(torch.uint8)
         y *= torch.tensor([w[i] for i in sp], device=y.device).view(-1, 1, 1, 1)

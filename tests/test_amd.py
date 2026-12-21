@@ -98,6 +98,34 @@ def test_the_vae_is_tiled_in_time_on_amd_only(monkeypatch):
     assert ltx._vae_tiles() is not None
 
 
+def test_a_large_canvas_is_tiled_on_a_small_card(monkeypatch):
+    pytest.importorskip("ltx_core")
+    monkeypatch.setattr(device, "pick", lambda: device.Device.CUDA)
+    monkeypatch.delenv("KUKKIRI_ROCM", raising=False)
+    monkeypatch.delenv("KUKKIRI_LTX_VAE_TILES", raising=False)
+    if torch.version.hip is not None:
+        pytest.skip("AMD tiles in time at every size")
+    monkeypatch.setattr(ltx, "_vae_card_is_small", lambda d: True)
+    assert ltx._vae_tiles(512, 512) is None and ltx._vae_tiles(544, 960) is None
+    t = ltx._vae_tiles(736, 1280)
+    assert (t.frames.tile_size, t.frames.overlap) == (40, 16) and not t.height.tile_size and not t.width.tile_size
+    t = ltx._vae_tiles(1088, 1920)
+    assert (t.frames.tile_size, t.height.tile_size, t.width.tile_size) == (40, 608, 1024)
+    assert (t.height.overlap, t.width.overlap) == (128, 128)
+    t = ltx._vae_tiles(1920, 1088)
+    assert (t.height.tile_size, t.width.tile_size) == (1024, 608)
+    t = ltx._vae_tiles(2016, 608)
+    assert t.height.tile_size == 1024 and not t.width.tile_size
+    monkeypatch.setenv("KUKKIRI_LTX_VAE_TILES", "0")
+    assert ltx._vae_tiles(1088, 1920) is None
+    monkeypatch.setenv("KUKKIRI_LTX_VAE_TILES", "1")
+    t = ltx._vae_tiles(1088, 1920)
+    assert t.frames.tile_size == 40 and not t.height.tile_size
+    monkeypatch.delenv("KUKKIRI_LTX_VAE_TILES")
+    monkeypatch.setattr(ltx, "_vae_card_is_small", lambda d: False)
+    assert ltx._vae_tiles(1088, 1920) is None
+
+
 def _restorer(monkeypatch, fail):
     r = ltx.LtxRestorer.__new__(ltx.LtxRestorer)
     r._warming = True

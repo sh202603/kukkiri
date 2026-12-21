@@ -531,16 +531,53 @@ def _kitchen_attention(module: torch.nn.Module) -> bool:
     return True
 
 
+FF_CHUNK_TOKENS, FF_CHUNK_ABOVE = 8192, 32768
+
+
+def _chunk_feed_forward(blocks) -> None:
+    def chunked(forward):
+        def call(x):
+            n = x.shape[-2]
+            if n <= FF_CHUNK_ABOVE:
+                return forward(x)
+            return torch.cat([forward(x[..., i:i + FF_CHUNK_TOKENS, :]) for i in range(0, n, FF_CHUNK_TOKENS)], dim=-2)
+
+        return call
+
+    for block in blocks:
+        if getattr(block, "ff", None) is not None:
+            block.ff.forward = chunked(block.ff.forward)
+
+
 VAE_TILE_FRAMES, VAE_TILE_OVERLAP = 40, 16
+VAE_TILE_SPACE, VAE_TILE_SPACE_OVERLAP = (608, 1024), 128
+VAE_TILED_PIXELS, VAE_TILED_SPACE_PIXELS, VAE_TILED_GB = 720 * 1280, 736 * 1280, 20
 
 
-def _vae_tiles():
+def _vae_card_is_small(device) -> bool:
+    if not torch.cuda.is_available():
+        return False
+    from kukkiri import limits
+
+    return limits.gpu_gb(torch.cuda.get_device_properties(device).total_memory / 2**30) < VAE_TILED_GB
+
+
+def _vae_tiles(h: int = 0, w: int = 0, device=None):
     env = os.environ.get("KUKKIRI_LTX_VAE_TILES")
-    if not (env == "1" if env else rocm()):
+    large = not env and h * w >= VAE_TILED_PIXELS and _vae_card_is_small(device)
+    if not (env == "1" if env else rocm() or large):
         return None
     from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 
-    return TileSizeConfig(frames=DimensionSizeConfig(tile_size=VAE_TILE_FRAMES, overlap=VAE_TILE_OVERLAP))
+    frames = DimensionSizeConfig(tile_size=VAE_TILE_FRAMES, overlap=VAE_TILE_OVERLAP)
+    if not large or h * w <= VAE_TILED_SPACE_PIXELS:
+        return TileSizeConfig(frames=frames)
+    th, tw = VAE_TILE_SPACE if h <= w else VAE_TILE_SPACE[::-1]
+
+    def axis(n, size):
+        return DimensionSizeConfig(tile_size=size, overlap=VAE_TILE_SPACE_OVERLAP) if n > size else DimensionSizeConfig()
+
+    return TileSizeConfig(frames=frames, height=axis(h, th), width=axis(w, tw))
 
 
 def pad_len(n: int) -> int:
@@ -603,6 +640,8 @@ class LtxRestorer:
                 _materialize_res_blocks(self.encoder, self.decoder)
             self.encoder = torch.compile(self.encoder)
             self.decoder.forward = torch.compile(self.decoder.forward)
+        if not compile:
+            _chunk_feed_forward(self.model.velocity_model.transformer_blocks)
         if resident_blocks is not None and resident_blocks < len(self.model.velocity_model.transformer_blocks):
             _stream_blocks(self.model.velocity_model.transformer_blocks, resident_blocks, self.device)
 
@@ -689,8 +728,11 @@ class LtxRestorer:
         m = pad_len(n)
         if m > n:
             x = torch.cat([x, x[-1:].expand(m - n, -1, -1, -1)])
-        video = (x.permute(3, 0, 1, 2)[None].float() / 127.5 - 1.0).to(self.vae_dtype)
-        tiles = _vae_tiles() if m > VAE_TILE_FRAMES + 1 else None
+        video = torch.cat([(x[i:i + 8].float() / 127.5 - 1.0).to(self.vae_dtype) for i in range(0, m, 8)])
+        video = video.permute(3, 0, 1, 2)[None]
+        tiles = _vae_tiles(h, w, self.device)
+        if tiles is not None and m <= VAE_TILE_FRAMES + 1 and not (tiles.height.tile_size or tiles.width.tile_size):
+            tiles = None
         ref = (self.encoder(video) if tiles is None else self.encoder.tiled_encode(video, tiles)).to(self.dtype)
         conds = [VideoConditionByReferenceLatent(ref)]
         if lead is not None:
@@ -730,7 +772,7 @@ class LtxRestorer:
         frames = torch.cat(list(self.decoder.decode_video(out.to(self.vae_dtype), tiles, g)))
         if not torch.isfinite(frames[:n]).all():
             raise RuntimeError("kiyo-ltx produced invalid values (NaN): please report this with the log")
-        out = (frames[:n].float().clamp(0, 1) * 255 + 0.5).to(torch.uint8).flip(-1)
+        out = torch.cat([(frames[i:min(i + 8, n)].float().clamp(0, 1) * 255 + 0.5).to(torch.uint8) for i in range(0, n, 8)]).flip(-1)
         self._drain()
         out = out.cpu().numpy()
         if self.resident_blocks is not None:

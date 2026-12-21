@@ -39,6 +39,36 @@ def test_every_frame_once_in_order_and_unchanged(n):
     assert all(t <= 96 and (h, w) == (32, 64) for t, h, w, _ in ltx.shapes)
 
 
+def test_padding_repeats_the_edge_without_a_float_copy():
+    import torch.nn.functional as F
+
+    x = torch.randint(0, 256, (3, 30, 50, 3), dtype=torch.uint8)
+    want = F.pad(x.permute(0, 3, 1, 2).float(), (0, 14, 0, 2), mode="replicate").permute(0, 2, 3, 1).to(torch.uint8)
+    got = full_frame._pad(x)
+    assert got.dtype == torch.uint8 and torch.equal(got, want)
+    y = torch.zeros(2, 32, 64, 3, dtype=torch.uint8)
+    assert full_frame._pad(y) is y
+
+
+def test_a_long_sequence_goes_through_the_feed_forward_in_pieces(monkeypatch):
+    import types
+
+    from kukkiri import ltx
+
+    monkeypatch.setattr(ltx, "FF_CHUNK_TOKENS", 4)
+    monkeypatch.setattr(ltx, "FF_CHUNK_ABOVE", 8)
+    ff = torch.nn.Sequential(torch.nn.Linear(6, 12), torch.nn.GELU(), torch.nn.Linear(12, 6))
+    seen = []
+    ff[0].register_forward_hook(lambda m, a, out: seen.append(a[0].shape[-2]))
+    blocks = [types.SimpleNamespace(ff=ff), types.SimpleNamespace()]
+    short, long = torch.randn(1, 8, 6), torch.randn(1, 10, 6)
+    want = ff.forward(short), ff.forward(long)
+    ltx._chunk_feed_forward(blocks)
+    seen.clear()
+    assert torch.equal(ff(short), want[0]) and seen == [8]
+    seen.clear()
+    assert torch.allclose(ff(long), want[1], atol=1e-6) and seen == [4, 4, 2]
+
 def test_too_little_gpu_memory_says_so():
     class Full:
         def restore_canvas(self, x, lead=None):
