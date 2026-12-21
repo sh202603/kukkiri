@@ -3,7 +3,7 @@
 # kukkiri
 
 > **About this branch (`nvfp4-full-frame`).** This is an experiment on top of
-> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.19.3, not an upstream release. It changes two things for
+> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.19.4, not an upstream release. It changes two things for
 > kiyo-ltx:
 >
 > - **`--full-frame` uses less GPU memory.** On cards under 20 GB the VAE works in tiles for a canvas of 720p or more,
