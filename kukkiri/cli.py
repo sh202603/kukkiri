@@ -177,6 +177,33 @@ def _package_versions() -> str:
     return "packages " + " ".join(out)
 
 
+def _nvfp4(args) -> int:
+    from kukkiri.weights import LORAS, default_dir, fetch_lora, has_adapter, is_ltx, version_of
+
+    def say(m):
+        print(m, file=sys.stderr)
+
+    try:
+        version = version_of(args.model)
+        if not is_ltx(version):
+            raise ValueError(f"{args.model} is not a kiyo-ltx model")
+        weights = Path(args.weights) if args.weights else default_dir(version)
+        if args.ltx_strength != 1.0 and not has_adapter(version):
+            if version not in LORAS:
+                raise ValueError(f"--ltx-strength is not available for {args.model}")
+            fetch_lora(weights, version, log=say)
+        from kukkiri.nvfp4 import convert
+
+        convert(weights, version, args.ltx_strength, log=say)
+    except ImportError as e:
+        say(f"error: NVFP4 weights need the comfy-kitchen package (pip install comfy-kitchen): {e}")
+        return 1
+    except Exception as e:
+        say(f"error: {e}")
+        return 1
+    return 0
+
+
 def _ltx_mode_line(src: Path, cfg) -> str:
     from kukkiri.remaster import _above_1080p, _ltx_map_blocks, _ltx_resident_blocks, _ltx_staged
     from kukkiri.video_io import probe
@@ -1103,6 +1130,12 @@ def main(argv: list[str] | None = None) -> None:
     d.add_argument("--base-url", help="download location, if not the default")
     d.add_argument("--detector", metavar="|".join(DETECTOR_NAMES), help="restore detector every model finds mosaics "
                    f"with (default: KUKKIRI_DETECTOR or {DEFAULT_DETECTOR}; v1: the one each model shipped with)")
+    n = sub.add_parser("nvfp4", help="convert a kiyo-ltx model to NVFP4 weights, which restore then uses by itself: "
+                       "faster on RTX 50 series GPUs, the output differs slightly (needs the comfy-kitchen package)")
+    n.add_argument("--model", required=True, help="which kiyo-ltx model: " + ", ".join(m for m in MODELS if "ltx" in m))
+    n.add_argument("--ltx-strength", type=_strength, default=1.0, metavar="S", help="the --ltx-strength the weights are "
+                   "for (default 1.0); each strength is its own file of about 8 GB")
+    n.add_argument("--weights", help="weights directory (default: KUKKIRI_WEIGHTS or a per-user folder)")
     c = sub.add_parser("check", help="check this machine: GPU, driver, memory, disk, model files, ffmpeg")
     c.add_argument("--weights", help="weights directory (default: KUKKIRI_WEIGHTS or a per-user folder)")
     c.add_argument("--model", help=f"which model: {', '.join(MODELS)} (default: the latest)")
@@ -1179,6 +1212,8 @@ def main(argv: list[str] | None = None) -> None:
         os._exit(rc)
     if args.cmd == "apply":
         sys.exit(_apply(args))
+    if args.cmd == "nvfp4":
+        sys.exit(_nvfp4(args))
     if args.cmd == "download-weights":
         from kukkiri.weights import default_dir, download, version_of
 

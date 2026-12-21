@@ -21,6 +21,7 @@ SIGMAS = (1.0, 0.725, 0.0)
 FPS = 30.0
 SEED = 42
 LEAD_STRENGTH = 0.85
+NVFP4_MAX = 448.0 * 6.0
 
 
 class Int8Linear(torch.nn.Module):
@@ -49,6 +50,69 @@ class Int8Linear(torch.nn.Module):
         if self.bias is not None:
             y = y + self.bias
         return y.reshape(*x.shape[:-1], self.out_features)
+
+
+class Nvfp4Linear(torch.nn.Module):
+
+    def __init__(self, in_features: int, out_features: int, bias: bool) -> None:
+        super().__init__()
+        import comfy_kitchen
+
+        self.kitchen = comfy_kitchen
+        self.in_features, self.out_features = in_features, out_features
+        self.register_buffer("weight", torch.empty(out_features, in_features // 2, dtype=torch.uint8))
+        self.register_buffer("weight_scale", torch.empty(-(-out_features // 128) * 128, -(-in_features // 64) * 4, dtype=torch.uint8))
+        self.register_buffer("weight_scale_2", torch.empty(1, dtype=torch.float32))
+        self.bias = torch.nn.Parameter(torch.empty(out_features, dtype=torch.bfloat16), False) if bias else None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        ck = self.kitchen
+        rows = x.reshape(-1, x.shape[-1])
+        blocks = self.weight_scale.view(torch.float8_e4m3fn)
+        if rows.shape[0] % 16:
+            y = (rows.float() @ ck.dequantize_nvfp4(self.weight, self.weight_scale_2, blocks, torch.float32).t()).to(x.dtype)
+            if self.bias is not None:
+                y = y + self.bias
+        else:
+            s = (rows.abs().amax().float().clamp_min(1e-8) / NVFP4_MAX).reshape(1)
+            q, q_blocks = ck.quantize_nvfp4(rows.contiguous(), s)
+            y = ck.scaled_mm_nvfp4(q, self.weight, s, self.weight_scale_2, q_blocks, blocks, bias=self.bias, out_dtype=x.dtype)
+        return y.reshape(*x.shape[:-1], self.out_features)
+
+
+def nvfp4_name(version: str, strength: float = 1.0) -> str:
+    return f"{version}-nvfp4.safetensors" if strength == 1.0 else f"{version}-nvfp4-s{strength:g}.safetensors"
+
+
+def nvfp4_path(weights_dir: Path, version: str | None, strength: float, device: torch.device) -> Path | None:
+    """The NVFP4 transformer `kukkiri nvfp4` made for this model and strength, if it can be used; None means int8.
+
+    The file holds the model's adapter merged at one strength. KUKKIRI_LTX_NVFP4=0 turns it off."""
+    if version is None or os.environ.get("KUKKIRI_LTX_NVFP4") == "0":
+        return None
+    path = Path(weights_dir) / nvfp4_name(version, strength)
+    if not path.is_file():
+        if strength != 1.0 and (Path(weights_dir) / nvfp4_name(version)).is_file():
+            logger.warning(f"kiyo-ltx: no NVFP4 weights for --ltx-strength {strength:g}, running the int8 model "
+                           f"(kukkiri nvfp4 --model kiyo-{version} --ltx-strength {strength:g} makes them)")
+        return None
+    why = ""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] < 10:
+        why = "the FP4 matrix product needs an RTX 50 series GPU"
+    else:
+        try:
+            import comfy_kitchen  # noqa: F401
+        except Exception as e:
+            why = f"comfy-kitchen does not load: {e}"
+        else:
+            with open(path, "rb") as f:
+                meta = _header(f)[1]
+            if meta.get("kukkiri_version") != version or float(meta.get("kukkiri_strength", 1.0)) != strength:
+                why = f"it was made for {meta.get('kukkiri_version')} at strength {meta.get('kukkiri_strength', '1')}"
+    if why:
+        logger.warning(f"kiyo-ltx: {path.name} is not used ({why}); running the int8 model")
+        return None
+    return path
 
 
 _DTYPES = {"I8": torch.int8, "U8": torch.uint8, "BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32,
@@ -159,10 +223,10 @@ def _read_to_device(path: Path, device: torch.device, on_host=lambda name: False
             view = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
         for name, info in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
             a, b = info["data_offsets"]
-            if view is not None and on_host(name) and info["dtype"] == "I8" and b > a:
+            if view is not None and on_host(name) and info["dtype"] in ("I8", "U8") and b > a:
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", UserWarning)
-                    t = torch.frombuffer(view, dtype=torch.int8, count=b - a, offset=base + a)
+                    t = torch.frombuffer(view, dtype=_DTYPES[info["dtype"]], count=b - a, offset=base + a)
                 out[name] = t.reshape(info["shape"])
                 continue
             f.seek(base + a)
@@ -398,11 +462,14 @@ def _load_transformer(path: Path, device: torch.device, keep: int | None = None,
     unmerged: dict = {}
     if adapter is not None:
         _merge_adapter(state, adapter[0], adapter[1], device, unmerged if mapped else None)
+    if any(k.endswith(".weight_scale_2") for k in state):
+        import comfy_kitchen  # noqa: F401  before the meta device below, or its lookup tables end up there
     for name, mod in list(model.named_modules()):
         if isinstance(mod, torch.nn.Linear) and f"{name}.weight_scale" in state:
             parent, _, child = name.rpartition(".")
             with torch.device("meta"):
-                q = Int8Linear(mod.in_features, mod.out_features, mod.bias is not None)
+                kind = Nvfp4Linear if f"{name}.weight_scale_2" in state else Int8Linear
+                q = kind(mod.in_features, mod.out_features, mod.bias is not None)
             setattr(model.get_submodule(parent), child, q)
     model.load_state_dict(state, strict=True, assign=True)
     for name, (a, b) in unmerged.items():
@@ -597,6 +664,10 @@ class LtxRestorer:
 
         tr, vae, prompt = ltx_paths(Path(weights_dir), version)
         extra = adapter_extra(version, strength)
+        fp4 = nvfp4_path(Path(weights_dir), version, strength, torch.device(device))
+        if fp4 is not None:
+            tr, extra = fp4, 0.0
+            logger.warning(f"kiyo-ltx: NVFP4 transformer {tr.name}")
         from kukkiri import health
 
         health.pinned.update(bytes=0, refused="")
