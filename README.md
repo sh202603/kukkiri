@@ -2,6 +2,20 @@
 
 # kukkiri
 
+> **About this branch (`nvfp4-full-frame`).** This is an experiment on top of
+> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.19.3, not an upstream release. It changes two things for
+> kiyo-ltx:
+>
+> - **`--full-frame` uses less GPU memory.** On cards under 20 GB the VAE works in tiles for a canvas of 720p or more,
+>   and some clip-sized temporaries are gone. On an RTX 5080 (16 GB), 720p no longer fills the card and 1080p completes.
+>   `KUKKIRI_LTX_VAE_TILES=0` turns the tiling off.
+> - **NVFP4 transformer weights.** `kukkiri nvfp4 --model kiyo-ltx-v1.2` writes a 4 bit copy of the transformer
+>   (8.4 GB) next to the int8 weights, and kiyo-ltx uses it when it is there: faster, with less RAM. It needs an RTX 50
+>   series GPU and `pip install comfy-kitchen==0.2.42`. `KUKKIRI_LTX_NVFP4=0` goes back to int8.
+>
+> Measured on Linux only so far. The output differs a little from int8 (38 to 46 dB, Y PSNR), and the visual checks are
+> not finished.
+
 Restore mosaic-censored video. kukkiri finds the pixelated areas in every frame, follows them through the scene and
 rebuilds what is under them, then writes the result back into the original video with its sound. It streams the
 video, so a two-hour film needs no more memory than a two-minute clip.
