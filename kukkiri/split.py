@@ -455,7 +455,12 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
     meta["fps"], meta["stride"] = fps, stride
     _write_json(meta_path, meta)
     bounds = meta["parts"]
-    _check_disk(dst, given, job)
+    matrix = None
+    if cfg.upscale:
+        from kukkiri.upscale import BITRATE_POWER, output_matrix
+
+        matrix = output_matrix(info, (scale_to[1] if scale_to else width) * cfg.upscale)
+    _check_disk(dst, given, job, cfg.upscale**BITRATE_POWER if cfg.upscale else 1)
     fps_out = fps / stride
     repeats = frame_repeats(readable, fps_out, n_src, float(info.get("duration") or 0), stride)
 
@@ -613,7 +618,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                     if mux is None and held and r:
                         mux = LiveMuxer(readable, dst, fps_out, total_out / fps_out, ffmpeg=ffmpeg, sar=info.get("sar"),
                                         size=(r["width"], r["height"]), rotation=info.get("rotation", 0),
-                                        codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir)
+                                        codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir,
+                                        matrix=matrix)
                         mux_size = (r["width"], r["height"])
                         for d in held:
                             mux.stdin.write(d)
@@ -629,7 +635,8 @@ def _split_once(src, dst, weights_dir, cfg, gpus, part_minutes, threshold, ffmpe
                             if size:
                                 mux = LiveMuxer(readable, dst, fps_out, total_out / fps_out, ffmpeg=ffmpeg,
                                                 sar=info.get("sar"), size=size, rotation=info.get("rotation", 0),
-                                                codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir)
+                                                codec=cfg.codec, subtitles=subtitles, comment=comment, live_dir=live_dir,
+                                                matrix=matrix)
                                 mux_size = size
                                 for d in held:
                                     mux.stdin.write(d)
@@ -707,11 +714,11 @@ def _stream_size(path: Path) -> tuple[int, int] | None:
         return None
 
 
-def _check_disk(dst: Path, src: Path, job: Path) -> None:
+def _check_disk(dst: Path, src: Path, job: Path, growth: float = 1) -> None:
     import shutil
 
     free = shutil.disk_usage(job).free
-    need = 3 * Path(src).stat().st_size
+    need = 3 * growth * Path(src).stat().st_size
     if free < need:
         print(f"warning: {free / 1e9:.0f} GB free next to the output; a split restore of this video may need about "
               f"{need / 1e9:.0f} GB there while it runs", file=sys.stderr, flush=True)

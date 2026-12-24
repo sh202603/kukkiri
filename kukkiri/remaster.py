@@ -56,6 +56,7 @@ class RemasterConfig:
     custom_detector: str | None = None
     bitrate: float | None = None
     version: str | None = None
+    upscale: int = 0
 
 
 VR_MAX_BITRATE = 80_000_000
@@ -223,7 +224,7 @@ def _ltx_staged(big: bool = False) -> bool:
         small, big_small = (LTX_STAGED_MAPPED_GB, LTX_STAGED_MAPPED_BIG_GB) if mapped else (LTX_STAGED_GB, LTX_STAGED_BIG_GB)
         staged = gb < small or short or (big and gb < big_small)
         if staged:
-            why = f"{gb:.0f} GB GPU" + (f", {ram:.0f} GB RAM" if short else "") + (", above 1080p" if big else "")
+            why = f"{gb:.0f} GB GPU" + (f", {ram:.0f} GB RAM" if short else "") + (", a large picture" if big else "")
             logger.info(f"kiyo-ltx staged mode ({why}): detection, LTX and kiyo run as separate passes (slower)")
     if staged:
         os.environ.setdefault("KUKKIRI_FRAME_BUDGET_GB", "1.5")
@@ -306,7 +307,8 @@ def made_with(cfg: RemasterConfig, weights_dir: Path | None = None) -> dict:
         det = "own"
     meta = {"kukkiri": __version__, "model": f"kiyo-{cfg.version}" if cfg.version else None,
             "detector": det, "sensitivity": cfg.sensitivity,
-            "ltx_strength": cfg.ltx_strength if cfg.ltx else None, "ltx_min_size": cfg.ltx_min_size if cfg.ltx else None}
+            "ltx_strength": cfg.ltx_strength if cfg.ltx else None, "ltx_min_size": cfg.ltx_min_size if cfg.ltx else None,
+            **({"upscale": cfg.upscale} if cfg.upscale else {})}
     if cfg.custom_detector and not cfg.vr:
         meta.update(detector="own", detector_file=Path(cfg.custom_detector).name, detector_hash=detector_digest(cfg.custom_detector)[:8])
     if cfg.custom_lora:
@@ -356,6 +358,11 @@ def _above_1080p(info: dict, cfg: RemasterConfig) -> bool:
     h, w = int(info.get("height") or 0), int(info.get("width") or 0)
     size = _output_size(h, w, cfg.max_pixels)
     h, w = size if size else (h, w)
+    if cfg.upscale:
+        from kukkiri.upscale import ONE_PASS_PIXELS
+
+        if h * w * cfg.upscale**2 > ONE_PASS_PIXELS:
+            return True
     return h * w > 1920 * 1088
 
 
@@ -1066,10 +1073,21 @@ def _restore_once(
         logger.info(f"variable frame rate: {n_frames} frames over {info.get('duration')} s -> {n_out} at {fps:.3f} fps")
     if scale_to:
         logger.info(f"source {height}p served at {scale_to[0]}p ({scale_to[1]}x{scale_to[0]})")
+    out_hw = frames.hw
+    if cfg.upscale:
+        from kukkiri import upscale
+
+        why = upscale.size_problem(*frames.hw, cfg.upscale)
+        if why:
+            raise Explained(why)
+        out_hw = upscale.output_size(*frames.hw, cfg.upscale)
+        logger.info(f"upscale: {frames.hw[1]}x{frames.hw[0]} -> {out_hw[1]}x{out_hw[0]}")
     src_bitrate = input_bitrate
     if src_bitrate and scale_to:
         src_bitrate = src_bitrate * (scale_to[0] * scale_to[1]) / (height * int(info.get("width") or 1))
-    floor = min_bitrate * frames.hw[0] * frames.hw[1] / (1920 * 1080)
+    if src_bitrate and cfg.upscale:
+        src_bitrate *= cfg.upscale**upscale.BITRATE_POWER
+    floor = min_bitrate * out_hw[0] * out_hw[1] / (1920 * 1080)
     cap = int(min(max(bitrate_factor * src_bitrate, floor), max_bitrate)) if src_bitrate else None
     if cap and cfg.codec == "hevc" and not cfg.codec_fitted:
         cap = int(cap * HEVC_BITRATE_SHARE)
@@ -1077,10 +1095,11 @@ def _restore_once(
         cap = int(cfg.bitrate * 1e6)
     logger.info(f"encode: source {(input_bitrate or 0) / 1e6:.2f} Mbps -> cap {cap / 1e6 if cap else None} Mbps")
     dst.parent.mkdir(parents=True, exist_ok=True)
+    matrix = upscale.output_matrix(info, out_hw[1], device.nv_video()) if cfg.upscale else None
     mux = _RawPart(dst) if part else LiveMuxer(
         src, dst, fps, n_out / fps, live_dir=Path(live_dir) if live_dir else None, ffmpeg=ffmpeg,
-        sar=info.get("sar"), size=(frames.hw[1], frames.hw[0]), rotation=info.get("rotation", 0), codec=cfg.codec,
-        subtitles=subtitles, comment=output_comment(made_with(cfg, weights_dir)),
+        sar=info.get("sar"), size=(out_hw[1], out_hw[0]), rotation=info.get("rotation", 0), codec=cfg.codec,
+        subtitles=subtitles, comment=output_comment(made_with(cfg, weights_dir)), matrix=matrix,
     )
     idr_period = mux.idr_period(fps) if live_dir else fragment_idr_period(fps)
     if part and not idr_period:
@@ -1089,14 +1108,22 @@ def _restore_once(
     if device.nv_video():
         try:
             writer = GpuVideoWriter(
-                work / "video.mp4", frames.hw[1], frames.hw[0], fps, qp=qp, ffmpeg=ffmpeg, max_bitrate=cap,
+                work / "video.mp4", out_hw[1], out_hw[0], fps, qp=qp, ffmpeg=ffmpeg, max_bitrate=cap,
                 preset=cfg.preset, stream=mux.stdin, idr_period=idr_period, codec=cfg.codec,
             )
         except Exception as e:
+            if cfg.upscale:
+                frames.stop()
+                mux.kill()
+                raise
             logger.warning(f"the GPU video encoder did not open, encoding with ffmpeg on the CPU (slower): {e}")
     if writer is None:
-        writer = FfmpegVideoWriter(frames.hw[1], frames.hw[0], fps, qp, mux.stdin, max_bitrate=cap, idr_period=idr_period,
+        writer = FfmpegVideoWriter(out_hw[1], out_hw[0], fps, qp, mux.stdin, max_bitrate=cap, idr_period=idr_period,
                                    ffmpeg=ffmpeg, codec=cfg.codec)
+    if cfg.upscale:
+        writer = upscale.UpscaleWriter(writer, cfg.upscale)
+        if getattr(restorer, "make_ltx", None) is None:
+            writer.start()  # in passes it waits until LTX has left the GPU
     patcher = None
     if patch:
         from kukkiri.patch import FFMPEG_READER, GPU_READER, PatchWriter, identity, nvdec_matrix, pack_repeats
@@ -1118,8 +1145,12 @@ def _restore_once(
 
     def sink(fi, f):
         nonlocal done
-        for _ in range(repeats[fi] if repeats and fi < len(repeats) else 1):
-            writer.write(f)
+        times = repeats[fi] if repeats and fi < len(repeats) else 1
+        if cfg.upscale:
+            writer.write(f, times)
+        else:
+            for _ in range(times):
+                writer.write(f)
         done += 1
         now = time.time()
         if done == 1:
@@ -1222,6 +1253,8 @@ def _restore_once(
                 progress(ProgressEvent(STAGED_SPANS["remaster"][0], "preparing", 0, n_frames))
             health.set_progress("loading kiyo's GPU engines (the first run builds them)")
             restorer.warm(CANVAS_SIZE)
+            if cfg.upscale:
+                writer.start()
             capped = _cap_to_free()
             source = JobSource(len(frames), maxsize=256)
 
@@ -1286,6 +1319,8 @@ def _restore_once(
         off = list(accumulate(repeats, initial=0))
         tracks = [(off[min(s, len(repeats))], off[min(e, len(repeats))], a) for s, e, a in tracks]
         faces = [(off[min(s, len(repeats))], off[min(e, len(repeats))]) for s, e in faces]
+    if cfg.upscale:
+        tracks = [(s, e, a * cfg.upscale**2) for s, e, a in tracks]
     d = {
         **{k: v for k, v in pstats.items() if k not in ("tracks", "face_tracks")},
         "n_windows": source.n_jobs if source else 0,
@@ -1316,8 +1351,8 @@ def _restore_once(
         detect_s=0.0,
         remaster_s=round(remaster_s, 1),
         total_s=round(time.time() - t0, 1),
-        width=frames.hw[1],
-        height=frames.hw[0],
+        width=out_hw[1],
+        height=out_hw[0],
         fps=round(fps, 3),
         source_bitrate=int(input_bitrate or 0),
         output_bitrate=0 if part else int(probe(dst).get("bit_rate") or 0),

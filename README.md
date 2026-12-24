@@ -122,6 +122,7 @@ video (`KUKKIRI_SPLIT=1`: about half, in parts, slower). Temporary files go to t
 | `--ltx-strength 0.7` | kiyo-ltx: how strongly its restoration training applies (default 1.0; 0.7 to 1.2 recommended). Lower invents less detail but restores less firmly |
 | `--keep-fps` | kiyo-ltx: keep sources above 30 fps at their full rate (about twice as slow; by default 59.94 becomes 29.97) |
 | `--full-frame` | kiyo-ltx: redraw the whole picture, for mosaics that are not found otherwise (see Limitations) |
+| `--upscale 2` / `4` | also upscale the whole picture with RelayVSR, for SD sources ([details](#upscale)) |
 | `--vr sbs` | side-by-side 180° VR video ([details](docs/vr.md)) |
 | `--patch` | also write a small patch file; `kukkiri apply`, or the small kukkiri-apply program on Windows, rebuilds the restored video from it and the original, no GPU needed (alpha, [details](docs/patches.md)) |
 | `--codec hevc` | HEVC output: about a third smaller at the same quality (`h264`, the default, plays everywhere) |
@@ -132,6 +133,32 @@ video (`KUKKIRI_SPLIT=1`: about half, in parts, slower). Temporary files go to t
 | `--previews` | also write up to three watermarked before/after clips |
 | `--skip-check` | restore even if the input looks uncensored |
 | `kukkiri check` | test the GPU, driver, disk, model files and ffmpeg |
+
+## Upscale
+
+```
+kukkiri restore input.mp4 --upscale 2
+kukkiri restore input.mp4 --model kiyo-ltx-v1.2 --full-frame --upscale 4
+```
+
+`--upscale 2` or `4` runs [RelayVSR](https://github.com/sh202603/RelayVSR) over the whole restored picture before it is
+encoded, in the same pass. The output is exactly 2 or 4 times the source, at most 4096 pixels a side, so 4x is for SD.
+It works with every model and with `--full-frame` (up to 720p on GPUs under 20 GB), not with `--vr` or `--patch`, and needs an NVIDIA GPU. The detail it
+adds is generated.
+
+It needs the fork linked above, not the original RelayVSR, and `diffusers`. Install both without their dependencies,
+which ask for an older PyTorch:
+
+```
+pip install --no-deps diffusers==0.37.1 git+https://github.com/sh202603/RelayVSR
+```
+
+Or set `KUKKIRI_RELAYVSR` to a checkout of the fork. The weights (`wan_x2.safetensors` and `flash_x2.safetensors` for
+2x, `wan.safetensors` and `flash.safetensors` for 4x) are not downloaded by kukkiri: they are read from
+`KUKKIRI_RELAYVSR_WEIGHTS`, else from `weights` in that checkout, else from `relayvsr` next to kukkiri's own weights
+folders (`~/.cache/kukkiri/weights/relayvsr` on Linux).
+
+On an RTX 5080, 640x480 is upscaled at about 40 fps (2x) or 10 fps (4x).
 
 ## Add mosaics
 

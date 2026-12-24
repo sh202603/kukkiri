@@ -15,6 +15,7 @@ from pathlib import Path
 SEGMENT_S = 4
 HLS_TIME = 0.5
 FRAGMENT_S = 2
+MATRICES = {"bt709": 1, "bt601": 6}
 logger = logging.getLogger(__name__)
 
 
@@ -44,6 +45,8 @@ def settings_text(meta: dict) -> str:
         parts.append(f"sensitivity {meta['sensitivity']}")
     if meta.get("ltx_min_size") is not None:
         parts.append(f"min area {100 * meta['ltx_min_size']:g}%")
+    if meta.get("upscale"):
+        parts.append(f"upscaled {meta['upscale']}x with RelayVSR")
     return ", ".join(parts)
 
 
@@ -321,6 +324,7 @@ class LiveMuxer:
         codec: str = "h264",
         subtitles: Path | None = None,
         comment: str | None = None,
+        matrix: str | None = None,
     ):
         self.src, self.dst, self.live_dir = Path(src), Path(dst), Path(live_dir) if live_dir else None
         self.subtitles = Path(subtitles) if subtitles else None
@@ -334,7 +338,12 @@ class LiveMuxer:
             aspect = f"{dar.numerator}:{dar.denominator}"
         self.cut = ["-t", f"{duration_s:.3f}"]
         self.video_only = partial_path(self.dst)
-        self.final = ["-bsf:v", f"{codec}_metadata=sample_aspect_ratio={sar[0]}/{sar[1]}", "-aspect", aspect] if sar else []
+        marks = [f"sample_aspect_ratio={sar[0]}/{sar[1]}"] if sar else []
+        if matrix:
+            marks += [f"matrix_coefficients={MATRICES[matrix]}", "video_full_range_flag=0"]
+        self.final = ["-bsf:v", f"{codec}_metadata={':'.join(marks)}"] if marks else []
+        if sar:
+            self.final += ["-aspect", aspect]
         if codec == "hevc":
             self.final += ["-tag:v", "hvc1"]
         if comment:

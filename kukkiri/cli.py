@@ -371,6 +371,16 @@ def _restore(args) -> int:
     if _patch_problem(args):
         print(f"error: {_patch_problem(args)}", file=sys.stderr)
         return 1
+    if getattr(args, "upscale", None):
+        from kukkiri import upscale
+
+        try:
+            if getattr(args, "vr", None):
+                raise Explained("--upscale does not work with --vr")
+            upscale.check(args.upscale)
+        except Explained as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
     if getattr(args, "low_ram", False):
         os.environ["KUKKIRI_LOW_RAM"] = "1"
     from kukkiri import limits
@@ -534,7 +544,7 @@ def _patch_problem(args) -> str | None:
         return None
     no = [flag for flag, on in (("--start / --duration", args.start or args.duration), ("--vr", getattr(args, "vr", None)),
                                 ("--full-frame", args.full_frame), ("--gpus", getattr(args, "gpus", None)),
-                                ("--max-1080p", args.max_1080p)) if on]
+                                ("--max-1080p", args.max_1080p), ("--upscale", getattr(args, "upscale", None))) if on]
     return f"--patch does not work with {', '.join(no)} yet" if no else None
 
 
@@ -597,7 +607,7 @@ def _apply(args) -> int:
 def _tag(args) -> str:
     if args.cmd == "add-mosaic":
         return f"{OUTPUT_TAG}-mosaic"
-    tag = f"{OUTPUT_TAG}-{args.model}"
+    tag = f"{OUTPUT_TAG}-{args.model}" + (f"-x{args.upscale}" if getattr(args, "upscale", None) else "")
     if args.start or args.duration:
         tag += "." + "_".join(t.replace(":", "-") for t in (args.start or "0", args.duration) if t)
     return tag
@@ -686,6 +696,27 @@ def _fit_codec(src: Path, cfg):
     return replace(cfg, codec="hevc", codec_fitted=True)
 
 
+def _check_upscaled_size(src: Path, cfg) -> None:
+    if not cfg.upscale:
+        return
+    from kukkiri.remaster import _output_size
+    from kukkiri.upscale import full_frame_problem, size_problem
+    from kukkiri.video_io import probe
+
+    info = probe(src)
+    h, w = int(info.get("height") or 0), int(info.get("width") or 0)
+    h, w = _output_size(h, w, cfg.max_pixels) or (h, w)
+    why = size_problem(h, w, cfg.upscale)
+    if not why and cfg.full_frame:
+        import torch
+
+        from kukkiri import limits
+
+        why = full_frame_problem(h, w, limits.gpu_gb(torch.cuda.get_device_properties(0).total_memory / 2**30))
+    if why:
+        raise Explained(why)
+
+
 def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original: Path | None = None,
                   section: tuple | None = None) -> int:
     import time
@@ -729,7 +760,9 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
                          bitrate_factor=QUALITY[getattr(args, "quality", "same")], bitrate=getattr(args, "bitrate", None),
                          ltx_strength=1.0 if getattr(args, "ltx_strength", None) is None else args.ltx_strength,
                          custom_lora=getattr(args, "custom_lora", None), custom_detector=getattr(args, "custom_detector", None),
-                         ltx_min_size=getattr(args, "ltx_min_size", LTX_MIN_SIZE_PCT) / 100)
+                         ltx_min_size=getattr(args, "ltx_min_size", LTX_MIN_SIZE_PCT) / 100,
+                         upscale=getattr(args, "upscale", None) or 0)
+    _check_upscaled_size(Path(src), cfg)
     cfg = _fit_codec(Path(src), cfg)
     if cfg.ltx and not cfg.full_frame and pick() is Device.CUDA:
         print(_ltx_mode_line(Path(src), cfg), file=sys.stderr)
@@ -782,7 +815,7 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
             print("\n" + "".join(traceback.format_exception(e))[-4000:], file=sys.stderr)
             raise Explained(why) from e
         raise
-    if first and r.frames and not cfg.full_frame and not cfg.vr and len(gpus or []) < 2:
+    if first and r.frames and not cfg.full_frame and not cfg.vr and not cfg.upscale and len(gpus or []) < 2:
         from kukkiri import estimate
         from kukkiri.video_io import probe
 
@@ -1137,6 +1170,9 @@ def main(argv: list[str] | None = None) -> None:
     r.add_argument("--full-frame", action="store_true", help="kiyo-ltx: redraw the whole picture instead of finding the "
                    "mosaics, for mosaics that are not found otherwise. Slow, needs a high-VRAM GPU, and "
                    "also redraws faces and areas without a mosaic; leave it off for ordinary censored video")
+    r.add_argument("--upscale", type=int, choices=[2, 4], help="also upscale the whole picture 2 or 4 times with RelayVSR "
+                   "(the sh202603/RelayVSR fork, installed separately), for SD sources; also with --full-frame. "
+                   "The output can be up to 4096 pixels a side")
     r.add_argument("--vr", choices=["sbs"], help="VR180 video layout: sbs = side-by-side eyes; the VR detector is "
                    "downloaded on first use")
     r.add_argument("--vr-lens", choices=["equirect", "fisheye"], default="equirect",

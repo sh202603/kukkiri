@@ -130,6 +130,7 @@ def probe(video: Path) -> dict:
         "duration": float(f.get("duration") or 0.0),
         "video_duration": float(s.get("duration") or f.get("duration") or 0.0),
         "bit_rate": int(s.get("bit_rate") or f.get("bit_rate") or 0),
+        "color_space": s["color_space"] if s.get("color_space") not in (None, "", "unknown", "unspecified") else None,
         "sar": _pixel_shape(s.get("sample_aspect_ratio", "")),
         "rotation": next((float(d["rotation"]) for d in s.get("side_data_list", []) if "rotation" in d), 0.0),
     }
