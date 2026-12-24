@@ -338,6 +338,10 @@ def _full_frame_low_memory(info: dict, cfg: RemasterConfig, blocks: int | None) 
     h, w = int(info.get("height") or 0), int(info.get("width") or 0)
     h, w = (-(-x // full_frame.SIDE) * full_frame.SIDE for x in _output_size(h, w, cfg.max_pixels) or (h, w))
     need = h * w / 1e6 * FULL_FRAME_GB_PER_MP + (48 if blocks is None else blocks) * LTX_BLOCK_GB + FULL_FRAME_MARGIN_GB
+    if cfg.upscale:
+        from kukkiri.upscale import memory_gb
+
+        need += memory_gb(h, w, cfg.upscale)
     return gb < need and not device.rocm()
 
 

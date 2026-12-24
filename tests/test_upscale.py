@@ -212,3 +212,16 @@ def test_full_frame_above_720p_is_refused_on_a_small_card():
     assert upscale.full_frame_problem(720, 1280, 15.5) is None
     assert "1920x1080" in upscale.full_frame_problem(1080, 1920, 15.5)
     assert upscale.full_frame_problem(1080, 1920, 24) is None
+
+
+@pytest.mark.parametrize("gb,blocks,hw,factor,small", [
+    (15.5, 0, (720, 1280), 0, False), (15.5, 0, (720, 1280), 2, True), (15.5, 0, (480, 854), 2, False),
+    (15.5, 0, (480, 854), 4, False), (24, 24, (720, 1280), 2, False)])
+def test_full_frame_leaves_room_for_the_upscaler(monkeypatch, gb, blocks, hw, factor, small):
+    from kukkiri import remaster
+
+    monkeypatch.setattr("torch.cuda.get_device_properties", lambda *a: types.SimpleNamespace(total_memory=int(gb * 2**30)))
+    monkeypatch.delenv("KUKKIRI_GPU_MEMORY_GB", raising=False)
+    monkeypatch.setattr(remaster.device, "rocm", lambda: False)
+    cfg = RemasterConfig(full_frame=True, upscale=factor)
+    assert remaster._full_frame_low_memory({"height": hw[0], "width": hw[1]}, cfg, blocks) is small

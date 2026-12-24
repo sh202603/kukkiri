@@ -26,10 +26,16 @@ BITRATE_POWER = 1.5  # detail per pixel falls as the picture grows: 2x gets 2.8 
 ONE_PASS_PIXELS = 3416 * 1920  # the largest output measured next to kiyo-ltx in one pass on a 16 GB card
 
 FULL_FRAME_PIXELS, FULL_FRAME_GB = 1280 * 720, 20  # on 16 GB, 720p fits with 2x and 1080p runs out part way
+GB_BASE, GB_PER_MP = 1.5, 0.6  # measured next to --full-frame at 854x480: 1.8 GB for 2x, 4.2 GB for 4x, rounded up
 
 
 def output_size(height: int, width: int, factor: int) -> tuple[int, int]:
     return height * factor, width * factor
+
+
+def memory_gb(height: int, width: int, factor: int) -> float:
+    h, w = output_size(height, width, factor)
+    return GB_BASE + h * w / 1e6 * GB_PER_MP
 
 
 def size_problem(height: int, width: int, factor: int) -> str | None:
