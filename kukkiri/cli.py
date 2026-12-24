@@ -696,6 +696,12 @@ def _fit_codec(src: Path, cfg):
     return replace(cfg, codec="hevc", codec_fitted=True)
 
 
+def _nothing_restored(factor: int = 0) -> str:
+    result = f"the video is only upscaled {factor}x" if factor else "the video is unchanged"
+    return (f"no mosaics found, so {result}. If it has one, try --sensitivity high, or --full-frame "
+            "(kiyo-ltx only; redraws the whole picture, needs a high-VRAM GPU)")
+
+
 def _check_upscaled_size(src: Path, cfg) -> None:
     if not cfg.upscale:
         return
@@ -834,8 +840,7 @@ def _run_remaster(remaster, src: Path, dst: Path, weights: Path, args, original:
         print(f"patch: {r.patch} ({Path(r.patch).stat().st_size / 1e6:.1f} MB): with the same original video, "
               "`kukkiri apply <original> <patch>` rebuilds the restored one without a GPU", file=sys.stderr)
     if not r.frames_touched:
-        print("no mosaics found, so the video is unchanged. If it has one, try --sensitivity high, or --full-frame "
-              "(kiyo-ltx only; redraws the whole picture, needs a high-VRAM GPU)", file=sys.stderr)
+        print(_nothing_restored(cfg.upscale), file=sys.stderr)
     if args.previews:
         from kukkiri.preview import make_previews
 

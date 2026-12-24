@@ -208,6 +208,11 @@ def test_the_output_is_named_after_the_factor():
     assert cli._tag(args) == ".kukkiri-kiyo-v4"
 
 
+def test_an_upscaled_video_without_mosaics_is_not_called_unchanged():
+    assert "the video is unchanged" in cli._nothing_restored()
+    assert "only upscaled 2x" in cli._nothing_restored(2) and "unchanged" not in cli._nothing_restored(2)
+
+
 def test_full_frame_above_720p_is_refused_on_a_small_card():
     assert upscale.full_frame_problem(720, 1280, 15.5) is None
     assert "1920x1080" in upscale.full_frame_problem(1080, 1920, 15.5)
