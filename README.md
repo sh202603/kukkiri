@@ -2,6 +2,26 @@
 
 # kukkiri
 
+> **About this branch (`relayvsr-upscale`).** This is an experiment on top of
+> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.19.6, not an upstream release. It adds one thing:
+>
+> - **`--upscale 2` or `4` enlarges the whole restored picture with RelayVSR**, in the same pass as the restore. It is
+>   meant for SD sources, and works with every model and with `--full-frame`. It needs a fork of RelayVSR and its
+>   weights. Tested on Linux with an RTX 5080 (16 GB) and clips of up to 20 seconds; long videos and Windows are not
+>   tested yet.
+>
+> Earlier versions of this branch also had their own NVFP4 weights and a `--full-frame` that uses less GPU memory.
+> Upstream has both since v0.19.5, so they are gone from here, and so is `kukkiri nvfp4`: set `KUKKIRI_LTX_NVFP4=1`
+> instead ([details](docs/linux.md#faster-kiyo-ltx-kernels-optional)).
+>
+> To get this branch (the other install commands below get upstream kukkiri, without `--upscale`):
+>
+> ```
+> git clone -b relayvsr-upscale https://github.com/sh202603/kukkiri && cd kukkiri
+> ```
+>
+> The whole setup, RelayVSR and its weights included: [Set up this branch](#set-up-this-branch).
+
 Restore mosaic-censored video. kukkiri finds the pixelated areas in every frame, follows them through the scene and
 rebuilds what is under them, then writes the result back into the original video with its sound. It streams the
 video, so a two-hour film needs no more memory than a two-minute clip.
@@ -23,6 +43,44 @@ normally censored.
 - With pip: Python 3.10+ and `ffmpeg` on the `PATH` (the Windows app includes both)
 
 ## Install
+
+### Set up this branch
+
+For Linux with an NVIDIA GPU, Python 3.12 or newer, `git` and `ffmpeg`.
+
+1. Get the branch and install it into `.venv`:
+
+   ```
+   git clone -b relayvsr-upscale https://github.com/sh202603/kukkiri && cd kukkiri
+   ./install.sh            # add --gui for the desktop app (it has no --upscale yet)
+   source .venv/bin/activate
+   ```
+
+2. For `--upscale`, add the [RelayVSR fork](https://github.com/sh202603/RelayVSR) (the original RelayVSR does not work
+   here) and `diffusers`. `--no-deps` matters: their dependencies ask for an older PyTorch.
+
+   ```
+   pip install --no-deps diffusers==0.37.1 git+https://github.com/sh202603/RelayVSR
+   ```
+
+3. Download the RelayVSR weights for the factor you want, or both (about 10 GB each):
+
+   ```
+   # 2x
+   hf download lightx2v/RelayVSR_X2 wan_x2.safetensors flash_x2.safetensors --local-dir ~/.cache/kukkiri/weights/relayvsr
+   # 4x
+   hf download kopper/RelayVSR wan.safetensors flash.safetensors --local-dir ~/.cache/kukkiri/weights/relayvsr
+   ```
+
+4. Optional, for kiyo-ltx on an RTX 50 series GPU: 4-bit weights (NVFP4), made when the model loads.
+
+   ```
+   pip install --no-deps comfy-kitchen==0.2.42
+   export KUKKIRI_LTX_NVFP4=1
+   ```
+
+Then `kukkiri restore input.mp4 --upscale 2`. After running `./install.sh` again, repeat the `pip install` lines if
+`--upscale` or NVFP4 stops working.
 
 ### Windows
 
