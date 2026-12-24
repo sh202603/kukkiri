@@ -7,8 +7,9 @@
 >
 > - **`--upscale 2` or `4` enlarges the whole restored picture with RelayVSR**, in the same pass as the restore. It is
 >   meant for SD sources, and works with every model and with `--full-frame`. It needs a fork of RelayVSR and its
->   weights. Tested on Linux with an RTX 5080 (16 GB) and clips of up to 20 seconds; long videos and Windows are not
->   tested yet.
+>   weights. Tested on Linux with an RTX 5080 (16 GB) and clips of up to 20 seconds, and on Windows with an RTX 5060 Ti
+>   (16 GB) and synthetic clips of up to 60 seconds. Not tested yet: longer videos, and on Windows with this version,
+>   upscaling while mosaics are restored.
 >
 > Earlier versions of this branch also had their own NVFP4 weights and a `--full-frame` that uses less GPU memory.
 > Upstream has both since v0.19.5, so they are gone from here, and so is `kukkiri nvfp4`: set `KUKKIRI_LTX_NVFP4=1`
