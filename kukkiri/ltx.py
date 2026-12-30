@@ -37,9 +37,12 @@ class Int8Linear(torch.nn.Module):
         self.register_buffer("lora_a", None)
         self.register_buffer("lora_b", None)
         self.lora_scale = 0.0
+        self.kitchen = False
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         rows = x.reshape(-1, x.shape[-1])
+        if self.kitchen and self.lora_a is None and rows.shape[0] > 16:
+            return _int8_linear(x, self.weight, self.weight_scale, self.bias)
         if rows.shape[0] > self.ROWS:
             y = torch.cat([self.forward(part) for part in rows.split(self.ROWS)])
             return y.reshape(*x.shape[:-1], self.out_features)
@@ -206,6 +209,34 @@ def _int8_layer(device: torch.device) -> type[Int8Linear]:
     logger.info(f"kiyo-ltx: {arch}: no INT8 matrix products (PyTorch's: {int_mm}; rocBLAS's: {direct}), computing "
                 "them in fp32 (slower)")
     return DequantizedInt8Linear
+
+
+@torch.library.custom_op("kukkiri::int8_linear", mutates_args=())
+def _int8_linear(x: torch.Tensor, weight: torch.Tensor, weight_scale: torch.Tensor, bias: torch.Tensor | None) -> torch.Tensor:
+    import comfy_kitchen
+
+    return comfy_kitchen.int8_linear(x, weight, weight_scale, bias, out_dtype=x.dtype)
+
+
+@_int8_linear.register_fake
+def _int8_linear_fake(x, weight, weight_scale, bias):
+    return torch.empty((*x.shape[:-1], weight.shape[0]), dtype=x.dtype, device=x.device)
+
+
+def _kitchen_linear(module: torch.nn.Module, device: torch.device) -> int:
+    if device.type != "cuda" or rocm():
+        return 0
+    try:
+        import comfy_kitchen
+    except ImportError:
+        return 0
+    registry = getattr(comfy_kitchen, "registry", None)
+    if not (callable(getattr(comfy_kitchen, "int8_linear", None)) and registry is not None and registry.is_available("cuda")):
+        return 0
+    layers = [m for m in module.modules() if isinstance(m, Int8Linear)]
+    for m in layers:
+        m.kitchen = True
+    return len(layers)
 
 
 class NvFp4Linear(torch.nn.Module):
@@ -923,6 +954,8 @@ class LtxRestorer:
             logger.info("kiyo-ltx: no memory-efficient attention on this GPU, computing it in slices (slower)")
         if not older and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_attention(self.model):
             logger.info("kiyo-ltx: self-attention on comfy-kitchen's int8 kernel")
+        if not (compile or older) and os.environ.get("KUKKIRI_LTX_KITCHEN", "1") != "0" and _kitchen_linear(self.model, self.device):
+            logger.info("kiyo-ltx: the int8 layers on comfy-kitchen's linear kernel")
         if compile:
             from ltx_core.model.transformer.compiling import CompilationConfig, compile_transformer
 

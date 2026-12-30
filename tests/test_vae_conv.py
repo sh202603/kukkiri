@@ -42,3 +42,55 @@ def test_kitchen_attention_matches_sdpa():
     split = lambda t: t.view(1, -1, 8, 32).transpose(1, 2).float()
     want = F.scaled_dot_product_attention(split(q), split(k), split(v)).transpose(1, 2).reshape(1, -1, 256)
     assert (got - want).abs().mean() < 0.05 * want.abs().mean()
+
+
+def _int8_layer(g, bias=True):
+    from kukkiri import ltx
+
+    lin = ltx.Int8Linear(256, 128, bias).to("cuda")
+    lin.weight = torch.randint(-127, 128, (128, 256), generator=g, dtype=torch.int8, device="cuda")
+    lin.weight_scale = torch.rand(128, generator=g, device="cuda") * 0.01
+    if bias:
+        lin.bias.data = torch.randn(128, generator=g, device="cuda").bfloat16()
+    return lin
+
+
+@pytest.mark.parametrize("bias", [True, False])
+def test_the_kitchen_linear_kernel_matches_the_int8_layer(bias):
+    from kukkiri import ltx
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    root = torch.nn.Module()
+    root.lin = _int8_layer(g, bias)
+    x = (torch.randn(2, 300, 256, generator=g, device="cuda") * torch.rand(2, 300, 1, generator=g, device="cuda") * 50).bfloat16()
+    plain = root.lin(x).float()
+    exact = x.float() @ (root.lin.weight.float() * root.lin.weight_scale[:, None]).t() + (root.lin.bias.float() if bias else 0)
+    assert ltx._kitchen_linear(root, torch.device("cuda")) == 1
+    got = root.lin(x)
+    assert got.shape == (2, 300, 128) and got.dtype == x.dtype
+    assert (got.float() - exact).pow(2).mean().sqrt() < 0.03 * exact.pow(2).mean().sqrt()
+    assert (got.float() - plain).pow(2).mean().sqrt() < 0.03 * exact.pow(2).mean().sqrt()
+
+
+def test_a_layer_with_an_unmerged_lora_and_a_few_rows_stay_off_the_kitchen_kernel(monkeypatch):
+    from kukkiri import ltx
+
+    g = torch.Generator(device="cuda").manual_seed(0)
+    root = torch.nn.Module()
+    root.lin = _int8_layer(g)
+    x = torch.randn(1, 64, 256, generator=g, device="cuda").bfloat16()
+    few, plain = root.lin(x[:, :8]), root.lin(x)
+    assert ltx._kitchen_linear(root, torch.device("cuda")) == 1
+    monkeypatch.setattr(ltx, "_int8_linear", lambda *a: pytest.fail("the kitchen kernel was used"))
+    assert torch.equal(root.lin(x[:, :8]), few)
+    root.lin.register_buffer("lora_a", torch.zeros(4, 256, device="cuda", dtype=torch.bfloat16))
+    root.lin.register_buffer("lora_b", torch.zeros(128, 4, device="cuda", dtype=torch.bfloat16))
+    assert torch.equal(root.lin(x), plain)
+
+
+def test_the_kitchen_linear_kernel_is_not_used_off_cuda():
+    from kukkiri import ltx
+
+    root = torch.nn.Module()
+    root.lin = ltx.Int8Linear(8, 8, False)
+    assert ltx._kitchen_linear(root, torch.device("cpu")) == 0 and not root.lin.kitchen
