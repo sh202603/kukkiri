@@ -3,13 +3,19 @@
 # kukkiri
 
 > **About this branch (`relayvsr-upscale`).** This is an experiment on top of
-> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.19.6, not an upstream release. It adds one thing:
+> [upstream kukkiri](https://github.com/treehog2/kukkiri) v0.20.1, not an upstream release. It adds two things:
 >
 > - **`--upscale 2` or `4` enlarges the whole restored picture with RelayVSR**, in the same pass as the restore. It is
 >   meant for SD sources, and works with every model and with `--full-frame`. It needs a fork of RelayVSR and its
->   weights. Tested on Linux with an RTX 5080 (16 GB) and clips of up to 20 seconds, and on Windows with an RTX 5060 Ti
->   (16 GB) and synthetic clips of up to 60 seconds. Not tested yet: longer videos, and on Windows with this version,
->   upscaling while mosaics are restored.
+>   weights. Tested when this branch was on v0.19.6: on Linux with an RTX 5080 (16 GB) and clips of up to 20 seconds,
+>   and on Windows with an RTX 5060 Ti (16 GB) and synthetic clips of up to 60 seconds. Not tested yet: longer videos,
+>   and on Windows, upscaling while mosaics are restored.
+> - **A faster `--full-frame` with comfy-kitchen installed**: kiyo-ltx's 8-bit layers run on comfy-kitchen's linear
+>   kernel where the model is not compiled, which is `--full-frame`. Measured on v0.19.9 with an RTX 5060 Ti (16 GB)
+>   and kiyo-ltx-v1.2: 27 to 37% less time over nine clips, at the same peak GPU memory. Ordinary restores are
+>   unchanged. `KUKKIRI_LTX_KITCHEN=0` turns it off.
+>
+> On v0.20.1 only the automated tests have been run: no video has been restored or upscaled with it yet.
 >
 > Earlier versions of this branch also had their own NVFP4 weights and a `--full-frame` that uses less GPU memory.
 > Upstream has both since v0.19.5, so they are gone from here, and so is `kukkiri nvfp4`: set `KUKKIRI_LTX_NVFP4=1`
@@ -73,7 +79,8 @@ For Linux with an NVIDIA GPU, Python 3.12 or newer, `git` and `ffmpeg`.
    hf download kopper/RelayVSR wan.safetensors flash.safetensors --local-dir ~/.cache/kukkiri/weights/relayvsr
    ```
 
-4. Optional, for kiyo-ltx on an RTX 50 series GPU: 4-bit weights (NVFP4), made when the model loads.
+4. Optional, for kiyo-ltx: comfy-kitchen's kernels, which this branch also uses for a faster `--full-frame`. On an
+   RTX 50 series GPU, the second line adds 4-bit weights (NVFP4), made when the model loads.
 
    ```
    pip install --no-deps comfy-kitchen==0.2.42
@@ -81,7 +88,8 @@ For Linux with an NVIDIA GPU, Python 3.12 or newer, `git` and `ffmpeg`.
    ```
 
 Then `kukkiri restore input.mp4 --upscale 2`. After running `./install.sh` again, repeat the `pip install` lines if
-`--upscale` or NVFP4 stops working.
+`--upscale`, NVFP4 or the faster `--full-frame` stops working (`restore -v` says `the int8 layers on comfy-kitchen's
+linear kernel` when that one is in use).
 
 ### Windows
 
